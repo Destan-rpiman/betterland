@@ -1,0 +1,7 @@
+/build/
+/desktop/build/
+*.user
+*.log
+*.swp
+/desktop/.cache/
+/graphify-out/
