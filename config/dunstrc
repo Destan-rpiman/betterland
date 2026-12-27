@@ -1,0 +1,35 @@
+[global]
+    origin = top-right
+    offset = (16, 16)
+    width = 338
+    height = (0, 300)
+    font = Adwaita Sans 11
+    format = "<b>%s</b>\n%b"
+    padding = 14
+    horizontal_padding = 17
+    text_icon_padding = 12
+    gap_size = 9
+    corner_radius = 14
+    frame_width = 2
+    max_icon_size = 36
+    progress_bar = true
+    progress_bar_height = 7
+    progress_bar_corner_radius = 3
+    progress_bar_frame_width = 0
+    progress_bar_max_width = 300
+    highlight = "#5cbfff, #777fff, #b374ff"
+
+[urgency_low]
+    background = "#101729"
+    foreground = "#c6d5f1"
+    frame_color = "#374970"
+
+[urgency_normal]
+    background = "#11172c"
+    foreground = "#e6ecff"
+    frame_color = "#728bff"
+
+[urgency_critical]
+    background = "#251529"
+    foreground = "#fff1f6"
+    frame_color = "#ff789e"

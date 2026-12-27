@@ -1,0 +1,32 @@
+* {
+  font-family: "Fira Code", "Noto Sans Mono", monospace;
+  font-size: 13px;
+  font-weight: 600;
+  min-height: 0;
+}
+window#waybar {
+  background: linear-gradient(100deg, #091427, #0d1020 50%, #180d29);
+  border-bottom: 1px solid #282344;
+  color: #eef2ff;
+}
+#workspaces { margin: 5px 13px; }
+#workspaces button {
+  padding: 0;
+  margin: 0 2px;
+  min-width: 29px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  text-shadow: none;
+  color: #cddfff;
+  transition: background-color 180ms ease, color 180ms ease;
+}
+#workspaces button.empty { color: #8998b5; }
+#workspaces button.visible { background-color: #273253; color: #bbd9ff; }
+#workspaces button:hover { background-color: #383365; color: #ffffff; }
+#workspaces button.active {
+  background: linear-gradient(115deg, #216edf, #8039db);
+  color: #ffffff;
+  font-weight: bold;
+}

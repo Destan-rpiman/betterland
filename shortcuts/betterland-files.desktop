@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=File Manager
+Name[tr]=Dosya Yöneticisi
+Comment=Browse your home folder with Dolphin
+Comment[tr]=Ev klasörünü Dolphin ile aç
+Icon=system-file-manager
+Exec=dolphin
+TryExec=dolphin
+Terminal=false
+StartupNotify=true
+Categories=System;FileTools;FileManager;

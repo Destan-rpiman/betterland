@@ -1,9 +1,9 @@
 diff --git a/hyprtester/src/tests/main/masa.cpp b/hyprtester/src/tests/main/masa.cpp
 new file mode 100644
-index 0000000..ac886ac
+index 0000000..cc6f85c
 --- /dev/null
 +++ b/hyprtester/src/tests/main/masa.cpp
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,50 @@
 +#include "tests.hpp"
 +#include "../../hyprctlCompat.hpp"
 +#include "../shared.hpp"
@@ -22,6 +22,7 @@ index 0000000..ac886ac
 +    OK(getFromSocket("/dispatch hl.dsp.window.minimize()"));
 +    EXPECT_CONTAINS(getFromSocket("/clients"), "special:masa-min-");
 +    EXPECT(Tests::windowCount(), 1);
++    OK(getFromSocket("/eval local w = hl.get_window('class:masa_restore'); assert(w and w.minimized and not w.visible)"));
 +    OK(getFromSocket(std::format("/dispatch hl.dsp.focus({{ window = 'stableid:{}' }})", ID)));
 +    EXPECT(Tests::getAttribute(getFromSocket("/activewindow"), "stableID"), ID);
 +    EXPECT(Tests::getAttribute(getFromSocket("/activewindow"), "workspace"), WORKSPACE);
@@ -38,6 +39,20 @@ index 0000000..ac886ac
 +    OK(getFromSocket("/dispatch hl.dsp.window.close()"));
 +    Tests::sync();
 +    EXPECT_CONTAINS(getFromSocket("/activewindow"), "class: masa_clear");
++}
++
++TEST_CASE(masaTranslucentTerminalAcceptsFocusAndClose) {
++    Hyprutils::Utils::CScopeGuard cleanup = {[] { Tests::killAllWindows(); }};
++    SPAWN_KITTY("masa_previous", {"--config", "NONE"});
++    const auto POS = getFromSocket("/cursorpos");
++    SPAWN_KITTY("kitty", {"--config", "NONE", "-o", "background_opacity=0.0", "-o", "confirm_os_window_close=0"});
++    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
++    EXPECT(Tests::getAttribute(getFromSocket("/activewindow"), "class"), "kitty");
++    EXPECT(getFromSocket("/cursorpos"), POS);
++    EXPECT_CONTAINS(getFromSocket("/activewindow"), "floating: 0");
++    OK(getFromSocket("/dispatch hl.dsp.window.close()"));
++    Tests::waitUntilWindowsN(1);
++    EXPECT_CONTAINS(getFromSocket("/clients"), "class: masa_previous");
 +}
 diff --git a/src/config/lua/bindings/LuaBindingsConfigRules.cpp b/src/config/lua/bindings/LuaBindingsConfigRules.cpp
 index 25b1c04..3c2cdd2 100644
@@ -114,6 +129,21 @@ index c277716..75a37d1 100644
          Internal::setDispatcherFn(L, "kill", hlWindowKill, 1);
          Internal::setDispatcherFn(L, "signal", hlWindowSignal, 1);
          Internal::setDispatcherFn(L, "float", hlWindowFloat, 1);
+diff --git a/src/config/lua/objects/LuaWindow.cpp b/src/config/lua/objects/LuaWindow.cpp
+index 93ee87d..b4e1017 100644
+--- a/src/config/lua/objects/LuaWindow.cpp
++++ b/src/config/lua/objects/LuaWindow.cpp
+@@ -78,7 +78,9 @@ static int windowIndex(lua_State* L) {
+     else if (key == "hidden")
+         lua_pushboolean(L, w->isHidden());
+     else if (key == "visible")
+-        lua_pushboolean(L, w->mapped() && w->acceptsInput() && w->alphaNonZero());
++        lua_pushboolean(L, w->mapped() && w->acceptsInput() && w->alphaNonZero() && !Desktop::Masa::minimized(w.lock()));
++    else if (key == "minimized")
++        lua_pushboolean(L, Desktop::Masa::minimized(w.lock()));
+     else if (key == "accepts_input")
+         lua_pushboolean(L, w->acceptsInput());
+     else if (key == "at") {
 diff --git a/src/config/shared/actions/ConfigActions.cpp b/src/config/shared/actions/ConfigActions.cpp
 index 69adc22..3b7b874 100644
 --- a/src/config/shared/actions/ConfigActions.cpp
@@ -414,10 +444,10 @@ index b5ebb48..4f8a3c6 100644
  };
 diff --git a/src/desktop/view/window/Masa.cpp b/src/desktop/view/window/Masa.cpp
 new file mode 100644
-index 0000000..190adcb
+index 0000000..d13d7fd
 --- /dev/null
 +++ b/src/desktop/view/window/Masa.cpp
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,293 @@
 +#include "Masa.hpp"
 +#include "Window.hpp"
 +#include "WindowMetadata.hpp"
@@ -552,7 +582,9 @@ index 0000000..190adcb
 +    s.nextProbe = NOW + (s.probes < 3 ? 160ms : (TERMINAL || s.transparent) ? 1800ms : 12s);
 +    ++s.probes;
 +    std::optional<bool> transparent;
-+    if (TAGS.isTagged("masa-opaque") || window->m_ruleApplicator->opaque().valueOrDefault())
++    // A translucent terminal is still a normal window. The explicit tag
++    // permits a deliberate overlay to opt back in.
++    if (TAGS.isTagged("masa-opaque") || (TERMINAL && !TAGS.isTagged("masa-transparent")) || window->m_ruleApplicator->opaque().valueOrDefault())
 +        transparent = false;
 +    else if (TAGS.isTagged("masa-transparent") || SURFACE->m_alphaModifier < 0.995F || SURFACE->m_overallOpacity < 0.995F)
 +        transparent = true;
@@ -588,13 +620,8 @@ index 0000000..190adcb
 +}
 +
 +bool Masa::hasTitle(const PHLWINDOW& w) {
-+    if (!w || !w->mapped() || !w->m_workspace || w->m_masa.transparent || !w->m_ruleApplicator->decorate().valueOrDefault() || w->backend().traits().overrideRedirect ||
-+        w->backend().traits().suggestsNoBorder)
-+        return false;
-+    const auto& TAGS = w->m_ruleApplicator->m_tagKeeper;
-+    if (TAGS.isTagged("masa-csd") || Fullscreen::controller()->getFullscreenModes(w).internal == Fullscreen::FSMODE_FULLSCREEN)
-+        return false;
-+    return w->m_masa.serverDecoration || TAGS.isTagged("masa-title");
++    // The client may supply its own title controls. We never draw a frame.
++    return validMapped(w) && !w->m_masa.serverDecoration && !w->m_masa.transparent && !w->backend().traits().overrideRedirect;
 +}
 +
 +bool Masa::minimized(const PHLWINDOW& w) {
@@ -750,8 +777,51 @@ index 0000000..3c81d87
 +    PHLWINDOW target(PHLWINDOW top, const Vector2D& point, bool mouse = false);
 +    PHLWINDOW activeTarget();
 +}
+diff --git a/src/desktop/view/window/WaylandBackend.cpp b/src/desktop/view/window/WaylandBackend.cpp
+index ab58a48..54d376b 100644
+--- a/src/desktop/view/window/WaylandBackend.cpp
++++ b/src/desktop/view/window/WaylandBackend.cpp
+@@ -172,18 +172,10 @@ CWaylandBackend::CWaylandBackend(SP<CXDGSurfaceResource> resource) : m_resource(
+ 
+             updateTraits(true);
+ 
+-            // This is tricky, but we essentially check if the app requested any type of maximize.
+-            // If it did, we send the inverse of our internal state.
+-            // This is because apps are always "maximized" under Hyprland + Wayland, check setMaximized().
+-            const auto REQUESTED_MAXIMIZE = TOPLEVEL->m_state.requestsMaximize.has_value();
+-            auto       requestsMaximize   = std::optional<bool>{std::nullopt};
+-            if (REQUESTED_MAXIMIZE)
+-                requestsMaximize = !Fullscreen::controller()->isFullscreen(m_window.lock(), Fullscreen::FSMODE_MAXIMIZED);
+-
+             m_events.stateRequest.emit({
+                 .fullscreen        = TOPLEVEL->m_state.requestsFullscreen,
+                 .fullscreenMonitor = TOPLEVEL->m_state.requestsFullscreenMonitor,
+-                .maximized         = requestsMaximize,
++                .maximized         = TOPLEVEL->m_state.requestsMaximize,
+                 .minimized         = TOPLEVEL->m_state.requestsMinimize,
+             });
+         });
+@@ -337,15 +329,9 @@ void CWaylandBackend::setFullscreen(bool fullscreen) {
+ }
+ 
+ void CWaylandBackend::setMaximized(bool maximized) {
+-    // Do not let Wayland propagate maximized states.
+-    // Hyprland always sets Maximized for apps to force them to not draw CSD.
+-    // Even in 2026, GTK can still draw CSD even with tiled properties,
+-    // and our MR to w-p to fix this problem has gotten the classic gnome "usecase????"
+-    // so we can't fucking do shit with this idiotic, braindead bs
+-
+-    // const auto RESOURCE = m_resource.lock();
+-    // if (RESOURCE && RESOURCE->m_toplevel)
+-    //     RESOURCE->m_toplevel->setMaximized(maximized);
++    const auto RESOURCE = m_resource.lock();
++    if (RESOURCE && RESOURCE->m_toplevel)
++        RESOURCE->m_toplevel->setMaximized(maximized);
+ }
+ 
+ void CWaylandBackend::setResizing(bool resizing) {
 diff --git a/src/desktop/view/window/Window.cpp b/src/desktop/view/window/Window.cpp
-index 0c96988..c18ac93 100644
+index 0c96988..2e78d83 100644
 --- a/src/desktop/view/window/Window.cpp
 +++ b/src/desktop/view/window/Window.cpp
 @@ -640,7 +640,7 @@ bool CWindow::shouldBlur(const Render::SWindowRenderPresentation& presentation)
@@ -773,7 +843,7 @@ index 0c96988..c18ac93 100644
      if (m_target->floating())
          Desktop::windowState()->raise(m_self.lock());
  
-@@ -846,6 +849,17 @@ void CWindow::activate(bool force) {
+@@ -846,6 +849,16 @@ void CWindow::activate(bool force) {
  }
  
  void CWindow::onUpdateState(const SBackendStateRequest& request) {
@@ -782,8 +852,7 @@ index 0c96988..c18ac93 100644
 +
 +    if (m_isMapped && request.maximized.has_value() && !request.fullscreen.has_value()) {
 +        // A toolkit can echo our initial maximized configure on first draw.
-+        // Server-decorated windows already handle the button on our frame.
-+        if (!m_masa.serverDecoration && !m_fullscreenPolicy->requestSuppression().maximize && Time::steadyNow() - m_masa.lastToggle > std::chrono::milliseconds(240))
++        if (Masa::hasTitle(m_self.lock()) && !m_fullscreenPolicy->requestSuppression().maximize && Time::steadyNow() - m_masa.lastToggle > std::chrono::milliseconds(240))
 +            Masa::toggleFloating(m_self.lock());
 +        return;
 +    }
@@ -791,7 +860,7 @@ index 0c96988..c18ac93 100644
      requestClientFullscreen({
          .fullscreen        = request.fullscreen,
          .maximized         = request.maximized,
-@@ -1182,6 +1196,8 @@ void CWindow::mapWindow() {
+@@ -1182,6 +1195,8 @@ void CWindow::mapWindow() {
      const auto METADATA = m_backend->metadata();
      const auto TRAITS   = m_backend->traits();
      m_metadata->initializeOnFirstMap(METADATA.title, METADATA.appID);
@@ -800,7 +869,7 @@ index 0c96988..c18ac93 100644
      m_state |= WINDOW_STATE_FIRST_MAP;
  
      // check for token
-@@ -1229,9 +1245,8 @@ void CWindow::mapWindow() {
+@@ -1229,9 +1244,8 @@ void CWindow::mapWindow() {
      // registers the animated vars and stuff
      onMap();
  
@@ -811,7 +880,24 @@ index 0c96988..c18ac93 100644
  
      if (TRAITS.suggestsNoInitialFocus)
          m_state |= WINDOW_STATE_NO_INITIAL_FOCUS;
-@@ -1788,6 +1803,8 @@ void CWindow::commitWindow(bool initialCommit) {
+@@ -1500,8 +1514,14 @@ void CWindow::mapWindow() {
+     // check LS focus grab
+     const auto PFORCEFOCUS  = Desktop::viewState()->query().forceFocus().runWindow();
+     const auto PLSFROMFOCUS = Desktop::viewState()->query().type(VIEW_TYPE_LAYER_SURFACE).surface(Desktop::focusState()->surface()).runLayer();
+-    if (PLSFROMFOCUS && PLSFROMFOCUS->m_layerSurface->m_current.keyboardInteractivity != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE)
+-        m_state |= WINDOW_STATE_NO_INITIAL_FOCUS;
++    // Clicking an icon gives the desktop on-demand keyboard focus. Hand it
++    // to the next normal window, respecting exclusive layers and silent rules.
++    if (PLSFROMFOCUS) {
++        const auto KEYS = PLSFROMFOCUS->m_layerSurface->m_current.keyboardInteractivity;
++        if (KEYS != ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE &&
++            !(KEYS == ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND && PLSFROMFOCUS->m_namespace == "masa-desktop"))
++            m_state |= WINDOW_STATE_NO_INITIAL_FOCUS;
++    }
+ 
+     // emit the hook event here after basic stuff has been initialized
+     // It must emit before FS operations so that window has decorations data
+@@ -1788,6 +1808,8 @@ void CWindow::commitWindow(bool initialCommit) {
      if (!m_isMapped || isHidden())
          return;
  
@@ -820,7 +906,7 @@ index 0c96988..c18ac93 100644
      if (!m_backend->isX11() && !Fullscreen::controller()->isFullscreen(m_self.lock()) && m_target->floating()) {
          const auto HINTS = m_backend->geometryHints(eBackendState::BACKEND_STATE_CURRENT);
          if (clampWindowSize(HINTS.minSize, HINTS.maxSize))
-@@ -1867,7 +1884,7 @@ void CWindow::onActivationRequest() {
+@@ -1867,7 +1889,7 @@ void CWindow::onActivationRequest() {
  }
  
  void CWindow::onMoveRequest() {
@@ -829,7 +915,7 @@ index 0c96988..c18ac93 100644
          return;
  
      if (m_ruleApplicator->noXdgDrags().valueOrDefault())
-@@ -1877,7 +1894,7 @@ void CWindow::onMoveRequest() {
+@@ -1877,7 +1899,7 @@ void CWindow::onMoveRequest() {
  }
  
  void CWindow::onResizeRequest(eBackendResizeEdge edge) {
@@ -861,26 +947,10 @@ index d0cf6bf..909cf03 100644
  
      inline bool valid(const PHLWINDOW& w) {
 diff --git a/src/desktop/view/window/WindowPresentation.cpp b/src/desktop/view/window/WindowPresentation.cpp
-index 984fb05..bd1cc3a 100644
+index 984fb05..d82970e 100644
 --- a/src/desktop/view/window/WindowPresentation.cpp
 +++ b/src/desktop/view/window/WindowPresentation.cpp
-@@ -9,6 +9,7 @@
- #include "../../../output/Monitor.hpp"
- #include "../../../protocols/core/Compositor.hpp"
- #include "../../../render/decorations/CHyprBorderDecoration.hpp"
-+#include "../../../render/decorations/CMasaDecoration.hpp"
- #include "../../../render/decorations/CHyprDropShadowDecoration.hpp"
- #include "../../../render/decorations/CHyprInnerGlowDecoration.hpp"
- #include "../../../render/decorations/DecorationPositioner.hpp"
-@@ -67,6 +68,7 @@ void CWindowPresentation::initialize() {
-     addDecorationInternal(m_shadowDecoration);
-     addDecorationInternal(m_borderDecoration);
-     addDecorationInternal(m_glowDecoration);
-+    addDecorationInternal(makeShared<CMasaDecoration>(WINDOW));
- 
-     m_borderDecoration->initializeAnimations();
-     Animation::mgr()->createAnimation(1.F, alpha(WINDOW_ALPHA_FADE), Config::animationTree()->getAnimationPropertyConfig("fadeIn"), WINDOW, AVARDAMAGE_ENTIRE);
-@@ -283,6 +285,8 @@ Render::SWindowPresentationState CWindowPresentation::renderPresentationState(co
+@@ -283,6 +283,8 @@ Render::SWindowPresentationState CWindowPresentation::renderPresentationState(co
  }
  
  float CWindowPresentation::rounding() {
@@ -912,31 +982,38 @@ index 2dcbf18..b4cc236 100644
          updateTraits(true);
      });
 diff --git a/src/ipc/s1/Commands.cpp b/src/ipc/s1/Commands.cpp
-index fb12ee2..1a8bfc9 100644
+index fb12ee2..0654456 100644
 --- a/src/ipc/s1/Commands.cpp
 +++ b/src/ipc/s1/Commands.cpp
-@@ -490,7 +490,12 @@ std::string CCommandFormatter::getWindowData(PHLWINDOW w, eHyprCtlOutputFormat f
+@@ -449,7 +449,7 @@ std::string CCommandFormatter::getWindowData(PHLWINDOW w, eHyprCtlOutputFormat f
+     };
+ 
+     const auto METADATA          = w->backend().metadata();
+-    const bool VISIBLE           = w->mapped() && w->acceptsInput() && w->alphaNonZero();
++    const bool VISIBLE           = w->mapped() && w->acceptsInput() && w->alphaNonZero() && !Desktop::Masa::minimized(w);
+     const auto WORKSPACE_ADDRESS = w->workspaceAddress();
+ 
+     if (format == eHyprCtlOutputFormat::FORMAT_JSON) {
+@@ -490,7 +490,11 @@ std::string CCommandFormatter::getWindowData(PHLWINDOW w, eHyprCtlOutputFormat f
      "xdgDescription": "{}",
      "contentType": "{}",
      "tearingHint": {},
 -    "stableId": "{:x}"
 +    "stableId": "{:x}",
 +    "masaTransparent": {},
-+    "masaTitle": {},
 +    "minimized": {},
 +    "restoreWorkspace": "{}",
 +    "noScreenShare": {}
  }},)#",
              rc<uintptr_t>(w.get()), (w->mapped() ? "true" : "false"), (w->isHidden() ? "true" : "false"), (VISIBLE ? "true" : "false"), (w->acceptsInput() ? "true" : "false"),
              sc<int>(w->position(Desktop::View::IGeometric::GEOMETRIC_GOAL).x),
-@@ -517,7 +522,12 @@ std::string CCommandFormatter::getWindowData(PHLWINDOW w, eHyprCtlOutputFormat f
+@@ -517,7 +521,11 @@ std::string CCommandFormatter::getWindowData(PHLWINDOW w, eHyprCtlOutputFormat f
              escapeJSONStrings(METADATA.tag.value_or("")),
              escapeJSONStrings(METADATA.description.value_or("")),
              escapeJSONStrings(NContentType::toString(w->getContentType())), ((w->m_hints & Desktop::View::WINDOW_HINT_TEAR) ? "true" : "false"),
 -            w->metadata().stableID());
 +            w->metadata().stableID(),
 +            w->m_masa.transparent,
-+            Desktop::Masa::hasTitle(w),
 +            Desktop::Masa::minimized(w),
 +            escapeJSONStrings(w->m_masa.origin.address),
 +            w->m_ruleApplicator->noScreenShare().valueOrDefault());
@@ -968,6 +1045,21 @@ index b6a2303..9e5c0bb 100644
      } else {
          // calculate new position
          const auto THIS_MON_POS = m_parent->space()->workspace()->m_monitor->m_position;
+diff --git a/src/layout/target/WindowTarget.cpp b/src/layout/target/WindowTarget.cpp
+index f987135..2132c12 100644
+--- a/src/layout/target/WindowTarget.cpp
++++ b/src/layout/target/WindowTarget.cpp
+@@ -290,6 +290,10 @@ void CWindowTarget::setFloating(bool x) {
+     m_cantLockCursor = false;
+ 
+     m_floating = x;
++    // Keep existing client-side restore / maximize controls in sync with
++    // both a title button and Super+V. No server-side title bar is added.
++    if (Desktop::Masa::hasTitle(m_window.lock()) && !m_window->backend().isX11())
++        m_window->backend().setMaximized(!x);
+     m_window->m_state &= ~Desktop::View::WINDOW_STATE_PINNED;
+     m_window->stateTracker().scheduleUpdate();
+ 
 diff --git a/src/managers/input/InputManager.cpp b/src/managers/input/InputManager.cpp
 index b39f439..7f194cd 100644
 --- a/src/managers/input/InputManager.cpp
@@ -1269,313 +1361,6 @@ index 79b60d1..9b53245 100644
          !PWINDOW->m_ruleApplicator->decorate().valueOrDefault()) {
          m_cachedBorderSize     = 0;
          m_borderSizeCacheDirty = false;
-diff --git a/src/render/decorations/CMasaDecoration.cpp b/src/render/decorations/CMasaDecoration.cpp
-new file mode 100644
-index 0000000..3276115
---- /dev/null
-+++ b/src/render/decorations/CMasaDecoration.cpp
-@@ -0,0 +1,259 @@
-+#include "CMasaDecoration.hpp"
-+#include "../../desktop/view/window/Window.hpp"
-+#include "../../desktop/view/window/WindowMetadata.hpp"
-+#include "../../desktop/view/window/WindowPresentation.hpp"
-+#include "../../desktop/state/FocusState.hpp"
-+#include "../../desktop/state/WindowState.hpp"
-+#include "../../config/shared/actions/ConfigActions.hpp"
-+#include "../../event/EventBus.hpp"
-+#include "../../layout/LayoutManager.hpp"
-+#include "../../layout/supplementary/DragController.hpp"
-+#include "../../managers/input/InputManager.hpp"
-+#include "../../output/Monitor.hpp"
-+#include "../pass/TexPassElement.hpp"
-+#include "../Renderer.hpp"
-+#include "../WindowRenderPresentation.hpp"
-+#include <algorithm>
-+#include <cmath>
-+#include <numbers>
-+#include <pango/pangocairo.h>
-+
-+using namespace Render;
-+
-+static constexpr int TITLE_HEIGHT  = 32;
-+static constexpr int BUTTON_WIDTH  = 30;
-+static constexpr int BUTTON_MARGIN = 5;
-+
-+CMasaDecoration::CMasaDecoration(PHLWINDOW w) : IHyprWindowDecoration(w) {
-+    m_motion = Event::bus()->m_events.input.mouse.move.listen([this](Vector2D point, Event::SCallbackInfo&) {
-+        if (!m_visible)
-+            return;
-+        const int BUTTON = std::max(0, hit(point));
-+        if (BUTTON == m_hover)
-+            return;
-+        m_hover = BUTTON;
-+        damageEntire();
-+    });
-+    m_button = Event::bus()->m_events.input.mouse.button.listen([this](IPointer::SButtonEvent event, Event::SCallbackInfo&) {
-+        if (event.button == 272 && m_pressed && (event.state == WL_POINTER_BUTTON_STATE_PRESSED || hit(g_pInputManager->getMouseCoordsInternal()) != m_pressed)) {
-+            m_pressed = 0;
-+            damageEntire();
-+        }
-+    });
-+}
-+
-+SDecorationPositioningInfo CMasaDecoration::getPositioningInfo() {
-+    m_visible = Desktop::Masa::hasTitle(owningWindow());
-+    SDecorationPositioningInfo info;
-+    info.policy         = DECORATION_POSITION_STICKY;
-+    info.edges          = DECORATION_EDGE_TOP;
-+    info.priority       = 11000;
-+    info.reserved       = true;
-+    info.desiredExtents = {{0, m_visible ? TITLE_HEIGHT : 0}, {0, 0}};
-+    return info;
-+}
-+
-+void CMasaDecoration::onPositioningReply(const SDecorationPositioningReply& reply) {
-+    m_assigned = reply.assignedGeometry;
-+}
-+
-+eDecorationType CMasaDecoration::getDecorationType() {
-+    return DECORATION_CUSTOM;
-+}
-+
-+eDecorationLayer CMasaDecoration::getDecorationLayer() {
-+    return DECORATION_LAYER_OVER;
-+}
-+
-+uint64_t CMasaDecoration::getDecorationFlags() {
-+    return DECORATION_ALLOWS_MOUSE_INPUT | DECORATION_PART_OF_MAIN_WINDOW;
-+}
-+
-+std::string CMasaDecoration::getDisplayName() {
-+    return "Masa";
-+}
-+
-+void CMasaDecoration::updateWindow(PHLWINDOW w) {
-+    const bool VISIBLE = Desktop::Masa::hasTitle(w);
-+    if (VISIBLE == m_visible)
-+        return;
-+    damageEntire();
-+    m_visible = VISIBLE;
-+    m_pressed = m_hover = 0;
-+    m_texture.reset();
-+    m_key.clear();
-+    g_pDecorationPositioner->repositionDeco(this);
-+}
-+
-+CBox CMasaDecoration::globalBox(const Render::SWindowRenderPresentation& presentation) const {
-+    CBox box = m_assigned;
-+    box.translate(g_pDecorationPositioner->getEdgeDefinedPoint(DECORATION_EDGE_TOP, owningWindow()));
-+    box.translate(presentation.workspaceOffset + presentation.floatingOffset);
-+    return box;
-+}
-+
-+void CMasaDecoration::damageEntire() {
-+    const auto W = owningWindow();
-+    if (!W || !m_visible || !W->mapped() || !W->m_workspace || m_assigned.h <= 0)
-+        return;
-+    g_pHyprRenderer->damageBox(globalBox(W->presentation().renderPresentation()).expand(1));
-+}
-+
-+void CMasaDecoration::onWindowFocus() {
-+    damageEntire();
-+}
-+
-+int CMasaDecoration::hit(const Vector2D& point) const {
-+    const auto W = owningWindow();
-+    if (!m_visible || !W || !W->mapped() || W->isHidden() || !W->m_workspace || !W->m_workspace->visible() || m_assigned.h <= 0)
-+        return -1;
-+    const auto BOX = globalBox(W->presentation().renderPresentation());
-+    if (!BOX.containsPoint(point))
-+        return -1;
-+    const double RIGHT = BOX.x + BOX.w - BUTTON_MARGIN - point.x;
-+    if (RIGHT < 0 || RIGHT >= 3 * BUTTON_WIDTH)
-+        return 0;
-+    return 1 + sc<int>(RIGHT / BUTTON_WIDTH);
-+}
-+
-+bool CMasaDecoration::onInputOnDeco(eInputType type, const Vector2D& point, std::any data) {
-+    const auto W = owningWindow();
-+    if (type != INPUT_TYPE_BUTTON || !Desktop::Masa::hasTitle(W))
-+        return false;
-+    const auto* E      = std::any_cast<IPointer::SButtonEvent>(&data);
-+    const auto  BUTTON = hit(point);
-+    if (!E || BUTTON < 0 || E->button != 272)
-+        return false;
-+    if (E->state == WL_POINTER_BUTTON_STATE_PRESSED) {
-+        Desktop::focusState()->rawWindowFocus(W, Desktop::FOCUS_REASON_CLICK_DOWN);
-+        if (W->isFloating())
-+            Desktop::windowState()->raise(W);
-+        m_pressed = BUTTON;
-+        damageEntire();
-+        if (!BUTTON && !g_layoutManager->dragController()->target())
-+            g_layoutManager->beginDragTarget(W->layoutTarget(), MBIND_MOVE, std::nullopt, true);
-+        return true;
-+    }
-+    const auto PRESSED = std::exchange(m_pressed, 0);
-+    damageEntire();
-+    if (PRESSED != BUTTON)
-+        return true;
-+    if (BUTTON == 1)
-+        Config::Actions::closeWindow(W);
-+    else if (BUTTON == 2)
-+        Desktop::Masa::toggleFloating(W);
-+    else if (BUTTON == 3)
-+        Desktop::Masa::setMinimized(W, true);
-+    return true;
-+}
-+
-+void CMasaDecoration::paint(int width, int height, float scale, const std::string& title, bool active, bool floating) {
-+    const auto   SURFACE = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
-+    const auto   CR      = cairo_create(SURFACE);
-+    const double W = width / scale, H = height / scale, R = std::min(8., W / 2.), MID = std::round(H * 0.5);
-+    cairo_scale(CR, scale, scale);
-+    cairo_move_to(CR, 0, H);
-+    cairo_arc(CR, R, R, R, std::numbers::pi, 1.5 * std::numbers::pi);
-+    cairo_arc(CR, W - R, R, R, 1.5 * std::numbers::pi, 2.0 * std::numbers::pi);
-+    cairo_line_to(CR, W, H);
-+    cairo_close_path(CR);
-+    if (active)
-+        cairo_set_source_rgb(CR, 0.173, 0.204, 0.239);
-+    else
-+        cairo_set_source_rgb(CR, 0.125, 0.149, 0.180);
-+    cairo_fill(CR);
-+    cairo_rectangle(CR, 0, H - 1, W, 1);
-+    cairo_set_source_rgba(CR, 0.70, 0.82, 0.92, 0.12);
-+    cairo_fill(CR);
-+
-+    const auto COLOR = [&] { cairo_set_source_rgba(CR, 0.94, 0.97, 1.0, active ? 1.0 : 0.77); };
-+    const auto LIMIT = sc<int>(W) - 2 * (3 * BUTTON_WIDTH + BUTTON_MARGIN + 5);
-+    if (LIMIT > 22 && !title.empty()) {
-+        const auto TEXT = pango_cairo_create_layout(CR);
-+        const auto FONT = pango_font_description_from_string("Noto Sans Medium 10");
-+        pango_font_description_set_absolute_size(FONT, 13 * PANGO_SCALE);
-+        pango_layout_set_font_description(TEXT, FONT);
-+        pango_layout_set_single_paragraph_mode(TEXT, TRUE);
-+        pango_layout_set_text(TEXT, title.c_str(), -1);
-+        pango_layout_set_width(TEXT, LIMIT * PANGO_SCALE);
-+        pango_layout_set_ellipsize(TEXT, PANGO_ELLIPSIZE_END);
-+        pango_layout_set_alignment(TEXT, PANGO_ALIGN_CENTER);
-+        int tw = 0, th = 0;
-+        pango_layout_get_pixel_size(TEXT, &tw, &th);
-+        cairo_move_to(CR, std::floor((W - LIMIT) / 2.), std::floor((H - th) / 2.));
-+        COLOR();
-+        pango_cairo_show_layout(CR, TEXT);
-+        pango_font_description_free(FONT);
-+        g_object_unref(TEXT);
-+    }
-+    cairo_set_line_width(CR, 1.55);
-+    cairo_set_line_cap(CR, CAIRO_LINE_CAP_ROUND);
-+    cairo_set_line_join(CR, CAIRO_LINE_JOIN_ROUND);
-+    const auto SQUARE = [CR](double x, double y, double side) {
-+        constexpr double CORNER = 1.65;
-+        cairo_new_sub_path(CR);
-+        cairo_arc(CR, x + side - CORNER, y + CORNER, CORNER, -std::numbers::pi / 2., 0.);
-+        cairo_arc(CR, x + side - CORNER, y + side - CORNER, CORNER, 0., std::numbers::pi / 2.);
-+        cairo_arc(CR, x + CORNER, y + side - CORNER, CORNER, std::numbers::pi / 2., std::numbers::pi);
-+        cairo_arc(CR, x + CORNER, y + CORNER, CORNER, std::numbers::pi, 1.5 * std::numbers::pi);
-+        cairo_close_path(CR);
-+    };
-+    for (int i = 1; i <= 3; ++i) {
-+        const double X = W - BUTTON_MARGIN - (i - .5) * BUTTON_WIDTH;
-+        if (X < 7.)
-+            continue;
-+        if (m_hover == i || m_pressed == i) {
-+            cairo_arc(CR, X, MID, 11, 0, 2 * std::numbers::pi);
-+            if (i == 1)
-+                cairo_set_source_rgb(CR, .89, .31, .35);
-+            else
-+                cairo_set_source_rgba(CR, .32, .69, 1., m_pressed == i ? .55 : .27);
-+            cairo_fill(CR);
-+        }
-+        COLOR();
-+        if (i == 1) {
-+            cairo_move_to(CR, X - 4, MID - 4);
-+            cairo_line_to(CR, X + 4, MID + 4);
-+            cairo_move_to(CR, X - 4, MID + 4);
-+            cairo_line_to(CR, X + 4, MID - 4);
-+        } else if (i == 2) {
-+            if (floating) {
-+                SQUARE(X - 5, MID - 2, 7);
-+                cairo_move_to(CR, X - 2, MID - 5);
-+                cairo_arc(CR, X + 3.35, MID - 3.35, 1.65, -std::numbers::pi / 2., 0.);
-+                cairo_line_to(CR, X + 5, MID + 2);
-+            } else
-+                SQUARE(X - 4.5, MID - 4.5, 9);
-+        } else {
-+            cairo_move_to(CR, X - 4.5, MID + 3);
-+            cairo_line_to(CR, X + 4.5, MID + 3);
-+        }
-+        cairo_stroke(CR);
-+    }
-+    cairo_surface_flush(SURFACE);
-+    m_texture = g_pHyprRenderer->createTexture(SURFACE);
-+    cairo_destroy(CR);
-+    cairo_surface_destroy(SURFACE);
-+}
-+
-+void CMasaDecoration::draw(Render::CRenderContext& ctx, PHLMONITOR mon, float const& a, const Render::SWindowRenderPresentation& presentation) {
-+    const auto W = owningWindow();
-+    if (!m_visible || !Desktop::Masa::hasTitle(W) || m_assigned.w <= 2 || m_assigned.h <= 1 || !mon)
-+        return;
-+    CBox box = globalBox(presentation);
-+    box.translate(-mon->m_position).scale(mon->m_scale).round();
-+    if (box.w < 2 || box.h < 2 || box.w > 16384 || box.h > 512)
-+        return;
-+    const bool  ACTIVE = Desktop::focusState()->window() == W;
-+    const auto& TITLE  = W->metadata().title().empty() ? W->metadata().appID() : W->metadata().title();
-+    const auto  KEY    = std::format("{}/{}/{}/{}/{}/{}/{}/{}", box.w, box.h, mon->m_scale, ACTIVE, W->isFloating(), m_hover, m_pressed, TITLE);
-+    if (m_key != KEY || !m_texture) {
-+        paint(sc<int>(box.w), sc<int>(box.h), mon->m_scale, TITLE, ACTIVE, W->isFloating());
-+        m_key = KEY;
-+    }
-+    CTexPassElement::SRenderData data;
-+    data.tex = m_texture;
-+    data.box = box;
-+    data.a   = a;
-+    g_pHyprRenderer->addPassElement(ctx, makeUnique<CTexPassElement>(std::move(data)));
-+}
-diff --git a/src/render/decorations/CMasaDecoration.hpp b/src/render/decorations/CMasaDecoration.hpp
-new file mode 100644
-index 0000000..827f2a5
---- /dev/null
-+++ b/src/render/decorations/CMasaDecoration.hpp
-@@ -0,0 +1,36 @@
-+#pragma once
-+#include "IHyprWindowDecoration.hpp"
-+#include "../../helpers/signal/Signal.hpp"
-+
-+namespace Render {
-+    class ITexture;
-+}
-+
-+class CMasaDecoration final : public IHyprWindowDecoration {
-+  public:
-+    explicit CMasaDecoration(PHLWINDOW window);
-+    SDecorationPositioningInfo getPositioningInfo() override;
-+    void                       onPositioningReply(const SDecorationPositioningReply&) override;
-+    void                       draw(Render::CRenderContext&, PHLMONITOR, float const&, const Render::SWindowRenderPresentation&) override;
-+    eDecorationType            getDecorationType() override;
-+    eDecorationLayer           getDecorationLayer() override;
-+    uint64_t                   getDecorationFlags() override;
-+    std::string                getDisplayName() override;
-+    void                       updateWindow(PHLWINDOW) override;
-+    void                       damageEntire() override;
-+    void                       onWindowFocus() override;
-+    bool                       onInputOnDeco(eInputType, const Vector2D&, std::any) override;
-+
-+  private:
-+    CBox                 globalBox(const Render::SWindowRenderPresentation&) const;
-+    int                  hit(const Vector2D&) const;
-+    void                 paint(int width, int height, float scale, const std::string& title, bool active, bool floating);
-+    CBox                 m_assigned;
-+    SP<Render::ITexture> m_texture;
-+    std::string          m_key;
-+    int                  m_hover   = 0;
-+    int                  m_pressed = 0;
-+    bool                 m_visible = false;
-+    CHyprSignalListener  m_motion;
-+    CHyprSignalListener  m_button;
-+};
 diff --git a/src/xwayland/XSurface.hpp b/src/xwayland/XSurface.hpp
 index ee38a3c..c5b42eb 100644
 --- a/src/xwayland/XSurface.hpp
